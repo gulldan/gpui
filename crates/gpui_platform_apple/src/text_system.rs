@@ -52,18 +52,25 @@ use objc2_core_text::{
 use parking_lot::{RwLock, RwLockUpgradableReadGuard};
 use pathfinder_geometry::{rect::RectF, vector::Vector2F};
 use smallvec::SmallVec;
-use std::{borrow::Cow, char, convert::TryFrom, ops::Range, ptr::NonNull, sync::Arc};
+use std::{
+    borrow::Cow,
+    char,
+    convert::TryFrom,
+    ops::Range,
+    ptr::NonNull,
+    sync::{Arc, OnceLock},
+};
 use unicode_segmentation::UnicodeSegmentation;
 
 #[cfg(target_os = "macos")]
-use {
-    gpui::{Hsla, Rgba},
-    std::sync::OnceLock,
-};
+use gpui::{Hsla, Rgba};
 
-use crate::open_type::{
-    AddedFace, WeightAxis, apply_features_and_fallbacks, find_fallback, normalized_weight,
-    serialize_face,
+use crate::{
+    open_type::{
+        AddedFace, WeightAxis, apply_features_and_fallbacks, find_fallback, normalized_weight,
+        serialize_face,
+    },
+    words::{Word, WordRules, words_stand_alone},
 };
 
 #[allow(non_upper_case_globals)]
@@ -163,6 +170,8 @@ struct LoadedFont {
     face_info: FontFaceInfo,
     metrics: font_kit::metrics::Metrics,
     weight_axis: Option<WeightAxis>,
+    /// Read when a line is first set in the font.
+    word_rules: OnceLock<Arc<WordRules>>,
 }
 
 struct AppleTextSystemState {
@@ -179,7 +188,7 @@ struct AppleTextSystemState {
     /// The source face includes its features and fallbacks. The coordinate is clamped.
     variations: FxHashMap<(FontId, u64), FontId>,
     tab_paragraph_styles: FxHashMap<(FontId, Pixels), TabParagraphStyle>,
-    shaped_runs: ShapedRunCache,
+    shaped_words: ShapedWordCache,
     missing_glyph_sink: Option<Arc<dyn MissingGlyphSink>>,
 }
 
@@ -191,73 +200,80 @@ struct SizedFonts(RwLock<FxHashMap<(FontId, u32), CTFont>>);
 /// Font sizes can animate, so the cache is cleared rather than left to grow.
 const MAX_SIZED_FONTS: usize = 256;
 
-/// Shaped ASCII font runs, shared by the lines they appear in. Highlighted code repeats most of
-/// its runs, and an edited line keeps all but one.
+/// Shaped words, shared by the lines they appear in. Most lines are made of words that other lines
+/// had before, and an edited line keeps all but one.
 ///
-/// Runs unused while a whole generation fills up are dropped with the previous generation.
+/// Words unused while a whole generation fills up are dropped with the previous generation.
 #[derive(Default)]
-struct ShapedRunCache {
-    current: ShapedRunGeneration,
-    previous: ShapedRunGeneration,
+struct ShapedWordCache {
+    current: ShapedWordGeneration,
+    previous: ShapedWordGeneration,
+    /// Fonts and exact sizes with advances that aren't whole or half font units, as in an instance
+    /// of a variable font between its masters. How Core Text rounds the last bit of such an advance
+    /// depends on the rest of the line, and on whether the font had the same glyphs before.
+    fractional_fonts: FxHashSet<(FontId, u32)>,
 }
 
 #[derive(Default)]
-struct ShapedRunGeneration {
-    /// Runs by font and exact size, then by text. `None` marks a run that depends on its line.
-    runs: FxHashMap<(FontId, u32), FxHashMap<Box<str>, Option<ShapedFontRun>>>,
+struct ShapedWordGeneration {
+    /// Words by font and exact size, then by text. `None` marks a word that depends on its line.
+    words: FxHashMap<(FontId, u32), FxHashMap<Box<str>, Option<ShapedWord>>>,
     text_len: usize,
 }
 
-/// How much text a generation of [`ShapedRunCache`] holds, about 700 KiB with its glyphs.
-const MAX_SHAPED_RUN_TEXT: usize = 16 * 1024;
+/// How much text a generation of [`ShapedWordCache`] holds, about 700 KiB with its glyphs.
+const MAX_SHAPED_WORD_TEXT: usize = 16 * 1024;
 
 /// Longer lines are always shaped whole, so that a single line can't fill the cache.
-const MAX_LINE_FROM_SHAPED_RUNS: usize = MAX_SHAPED_RUN_TEXT / 4;
+const MAX_LINE_FROM_WORDS: usize = MAX_SHAPED_WORD_TEXT / 4;
 
-/// A font run of an ASCII line.
-struct AsciiRun<'a> {
-    text: &'a str,
+/// A word of a line with the font requested for it.
+struct LineWord<'a> {
+    word: Word<'a>,
     font_id: FontId,
     font_size: Pixels,
 }
 
-/// The glyphs of a font run, with positions and indices relative to its start.
-struct ShapedFontRun {
-    glyphs: Box<[ShapedRunGlyph]>,
-    width: CGFloat,
+/// The glyphs of a word, with indices relative to its start. All are of one font, which for emoji
+/// isn't the requested one.
+struct ShapedWord {
+    font_id: FontId,
+    glyphs: Box<[ShapedWordGlyph]>,
 }
 
-struct ShapedRunGlyph {
+struct ShapedWordGlyph {
+    advance: CGFloat,
     id: CGGlyph,
     index: u16,
     is_emoji: bool,
-    position: CGPoint,
 }
 
-impl ShapedRunCache {
-    /// Marks the run as used. Returns whether it is cached.
-    fn touch(&mut self, run: &AsciiRun) -> bool {
-        let font = run.sized_font();
-        if self.get(run).is_some() {
-            return true;
+impl ShapedWordCache {
+    /// Marks the words as used and returns the indices of those that aren't cached, or `None` if
+    /// one of them depends on its line.
+    fn find_missing(&mut self, words: &[LineWord]) -> Option<SmallVec<[usize; 16]>> {
+        let mut missing = SmallVec::new();
+        for (ix, word) in words.iter().enumerate() {
+            if self.get(word).is_none() {
+                let font = word.sized_font();
+                let previous = self.previous.words.get_mut(&font);
+                match previous.and_then(|words| words.remove_entry(word.word.text)) {
+                    Some((text, shaped)) => self.insert(font, text, shaped),
+                    None => missing.push(ix),
+                }
+            }
+            if let Some(None) = self.get(word) {
+                return None;
+            }
         }
-        let Some((text, shaped)) = self
-            .previous
-            .runs
-            .get_mut(&font)
-            .and_then(|runs| runs.remove_entry(run.text))
-        else {
-            return false;
-        };
-        self.insert(font, text, shaped);
-        true
+        Some(missing)
     }
 
-    fn insert(&mut self, font: (FontId, u32), text: Box<str>, shaped: Option<ShapedFontRun>) {
+    fn insert(&mut self, font: (FontId, u32), text: Box<str>, shaped: Option<ShapedWord>) {
         let text_len = text.len();
         let replaced = self
             .current
-            .runs
+            .words
             .entry(font)
             .or_default()
             .insert(text, shaped);
@@ -266,19 +282,22 @@ impl ShapedRunCache {
         }
     }
 
-    fn get(&self, run: &AsciiRun) -> Option<&Option<ShapedFontRun>> {
-        self.current.runs.get(&run.sized_font())?.get(run.text)
+    fn get(&self, word: &LineWord) -> Option<&Option<ShapedWord>> {
+        self.current
+            .words
+            .get(&word.sized_font())?
+            .get(word.word.text)
     }
 
-    /// Makes room for another line. The runs of a line are never dropped while it is laid out.
+    /// Makes room for another line. The words of a line are never dropped while it is laid out.
     fn start_line(&mut self) {
-        if self.current.text_len >= MAX_SHAPED_RUN_TEXT {
+        if self.current.text_len >= MAX_SHAPED_WORD_TEXT {
             self.previous = std::mem::take(&mut self.current);
         }
     }
 }
 
-impl AsciiRun<'_> {
+impl LineWord<'_> {
     fn sized_font(&self) -> (FontId, u32) {
         (self.font_id, f32::from(self.font_size).to_bits())
     }
@@ -300,11 +319,23 @@ impl AppleTextSystem {
                 variants: FxHashMap::default(),
                 variations: FxHashMap::default(),
                 tab_paragraph_styles: FxHashMap::default(),
-                shaped_runs: ShapedRunCache::default(),
+                shaped_words: ShapedWordCache::default(),
                 missing_glyph_sink: None,
             }),
             sized_fonts: SizedFonts::default(),
         }
+    }
+}
+
+impl LoadedFont {
+    fn word_rules(&self) -> &WordRules {
+        self.word_rules.get_or_init(|| {
+            let native_font = self.font.native_font();
+            Arc::new(WordRules::new(
+                |tag| native_font.get_font_table(u32::from_be_bytes(tag)),
+                |character| self.font.glyph_for_char(character),
+            ))
+        })
     }
 }
 
@@ -643,8 +674,11 @@ impl AppleTextSystemState {
                 metrics: font.metrics(),
                 font,
                 weight_axis,
+                word_rules: OnceLock::new(),
             });
         }
+        // Emoji have the font of a name, which can be another one now.
+        self.shaped_words = ShapedWordCache::default();
         Ok(font_ids)
     }
 
@@ -673,6 +707,7 @@ impl AppleTextSystemState {
         let font_id = FontId(self.fonts.len());
         if let Some(name) = loaded.font.postscript_name() {
             self.font_ids_by_postscript_name.insert(name, font_id);
+            self.shaped_words = ShapedWordCache::default();
         }
         self.fonts.push(loaded);
         self.variants.insert(key, font_id);
@@ -698,6 +733,7 @@ impl AppleTextSystemState {
                     font,
                     face_info: source.face_info.clone(),
                     weight_axis: Some(axis),
+                    word_rules: source.word_rules.clone(),
                 });
                 id
             })
@@ -738,6 +774,7 @@ impl AppleTextSystemState {
                 metrics: font.metrics(),
                 font,
                 weight_axis: None,
+                word_rules: OnceLock::new(),
             });
             font_id
         }
@@ -1001,202 +1038,265 @@ impl SizedFonts {
 }
 
 impl AppleTextSystemState {
-    /// Assembles an ASCII line of several font runs from the runs shaped for earlier lines.
-    ///
-    /// Core Text gives the same glyphs either way: `layout_line` alternates the font size, so
-    /// adjacent runs are never joined or kerned, and ASCII needs no reordering. Returns `None` if
-    /// the line is long or has tabs or characters its fonts lack.
-    fn layout_line_from_shaped_runs(
-        &mut self,
-        text: &str,
+    /// Cuts a line into words, or returns `None` if they depend on each other or the line is long.
+    fn split_words<'a>(
+        &self,
+        text: &'a str,
         font_size: Pixels,
         font_runs: &[FontRun],
-        sized_fonts: &SizedFonts,
-    ) -> Option<LineLayout> {
-        if font_runs.len() < 2
-            || text.len() > MAX_LINE_FROM_SHAPED_RUNS
+    ) -> Option<SmallVec<[LineWord<'a>; 16]>> {
+        if text.is_empty()
+            || text.len() > MAX_LINE_FROM_WORDS
             || font_runs.iter().map(|run| run.len).sum::<usize>() != text.len()
-            || text.bytes().any(|byte| byte.is_ascii_control())
         {
             return None;
         }
-        let mut max_ascent = 0.0f32;
-        let mut max_descent = 0.0f32;
-        let mut line_runs = SmallVec::<[AsciiRun; 16]>::new();
+        let mut words = SmallVec::<[LineWord; 16]>::new();
         let mut rest = text;
-        for run in font_runs {
-            let metrics = &self.fonts[run.font_id.0].metrics;
-            let font_scale = f32::from(font_size) / metrics.units_per_em as f32;
-            max_ascent = max_ascent.max(metrics.ascent * font_scale);
-            max_descent = max_descent.max(-metrics.descent * font_scale);
-            if run.len == 0 {
-                continue;
+        // The sizes alternate as in `layout_whole_line`.
+        let mut sizes = [font_size, px(f32::from(font_size).next_up())];
+        for run in font_runs.iter().filter(|run| run.len > 0) {
+            let sized_font = (run.font_id, f32::from(sizes[0]).to_bits());
+            if self.shaped_words.fractional_fonts.contains(&sized_font) {
+                return None;
             }
             let run_text;
             (run_text, rest) = rest.split_at(run.len);
-            line_runs.push(AsciiRun {
-                text: run_text,
-                font_id: run.font_id,
-                font_size: if line_runs.len() % 2 == 1 {
-                    px(f32::from(font_size).next_up())
-                } else {
-                    font_size
-                },
+            let rules = self.fonts[run.font_id.0].word_rules();
+            let is_split = rules.split(run_text, |word| {
+                words.push(LineWord {
+                    word,
+                    font_id: run.font_id,
+                    font_size: sizes[0],
+                });
             });
+            if !is_split {
+                return None;
+            }
+            sizes.swap(0, 1);
         }
+        let with_rules = words
+            .iter()
+            .map(|word| (word.word, self.fonts[word.font_id.0].word_rules()));
+        (text.is_ascii() || words_stand_alone(with_rules)).then_some(words)
+    }
 
-        self.shaped_runs.start_line();
-        let mut resolved = SmallVec::<[_; 16]>::new();
-        for (ix, run) in line_runs.iter().enumerate() {
-            if let Some(shaped) = self.shaped_runs.get(run) {
-                resolved.push((run, shaped));
-                continue;
-            }
-
-            // Inserting or promoting runs can invalidate references into the current generation.
-            drop(resolved);
-            let missing: SmallVec<[usize; 16]> = (ix..line_runs.len())
-                .filter(|&ix| !self.shaped_runs.touch(&line_runs[ix]))
-                .collect();
-            // One Core Text line costs less than many short ones.
-            if missing.len() * 2 > line_runs.len() {
-                self.shape_ascii_runs(&line_runs, sized_fonts);
-            } else {
-                for ix in missing {
-                    self.shape_ascii_runs(&line_runs[ix..=ix], sized_fonts);
-                }
-            }
-            resolved = SmallVec::with_capacity(line_runs.len());
-            for run in &line_runs {
-                resolved.push((run, self.shaped_runs.get(run)?));
-            }
-            break;
+    /// Puts a line together from words shaped before, if the cache has all of them.
+    ///
+    /// The result is the same as that of [`Self::layout_whole_line`]. No font rule reaches from one
+    /// word to the next, and Core Text never joins or kerns adjacent font runs, because their sizes
+    /// differ.
+    fn layout_words(
+        &self,
+        words: &[LineWord],
+        len: usize,
+        font_size: Pixels,
+        font_runs: &[FontRun],
+    ) -> Option<LineLayout> {
+        let mut shaped = SmallVec::<[&ShapedWord; 16]>::new();
+        for word in words {
+            shaped.push(self.shaped_words.get(word)?.as_ref()?);
         }
-
         let mut runs = Vec::new();
-        let mut width: CGFloat = 0.0;
+        let mut x: CGFloat = 0.0;
         let mut start = 0;
-        for group in resolved.chunk_by(|a, b| a.0.font_id == b.0.font_id) {
-            let count = group.iter().try_fold(0, |count, (_, shaped)| {
-                Some(count + shaped.as_ref()?.glyphs.len())
-            })?;
+        let mut words = words.iter();
+        for shaped in shaped.chunk_by(|a, b| a.font_id == b.font_id) {
+            let count = shaped.iter().map(|shaped| shaped.glyphs.len()).sum();
             let mut glyphs = ShapedGlyphs::with_capacity(count);
-            for (run, shaped) in group {
-                let shaped = shaped.as_ref()?;
+            for (shaped, word) in shaped.iter().zip(&mut words) {
                 for glyph in &shaped.glyphs {
-                    let position = glyph.position;
                     glyphs.push(ShapedGlyph {
                         id: GlyphId(glyph.id.into()),
-                        position: point((width + position.x) as f32, -position.y as f32).map(px),
+                        position: point(x as f32, -0.0).map(px),
                         index: start + usize::from(glyph.index),
                         is_emoji: glyph.is_emoji,
                     });
+                    // Core Text places glyphs the same way, so positions are equal to the last bit.
+                    x += glyph.advance;
                 }
-                width += shaped.width;
-                start += run.text.len();
+                start += word.word.text.len();
             }
             runs.push(ShapedRun {
-                font_id: group[0].0.font_id,
+                font_id: shaped[0].font_id,
                 glyphs,
             });
         }
+        // For the width, Core Text adds up the same advances in another order. A sum halfway between
+        // two `f32` values can then be rounded to the other one.
+        let error = x * CGFloat::EPSILON * len as CGFloat;
+        if (x - error) as f32 != (x + error) as f32 {
+            return None;
+        }
+        let (mut ascent, mut descent) = (0.0f32, 0.0f32);
+        for run in font_runs {
+            let metrics = &self.fonts[run.font_id.0].metrics;
+            let font_scale = f32::from(font_size) / metrics.units_per_em as f32;
+            ascent = ascent.max(metrics.ascent * font_scale);
+            descent = descent.max(-metrics.descent * font_scale);
+        }
         Some(LineLayout {
-            runs,
             font_size,
-            width: width.into(),
-            ascent: max_ascent.into(),
-            descent: max_descent.into(),
-            len: text.len(),
+            width: x.into(),
+            ascent: ascent.into(),
+            descent: descent.into(),
+            runs,
+            len,
         })
     }
 
-    /// Shapes adjacent runs of a line in one Core Text line and caches each of them. Runs that need
-    /// a fallback font are cached as `None`, since the fallback is up to the whole line.
-    fn shape_ascii_runs(&mut self, runs: &[AsciiRun], sized_fonts: &SizedFonts) {
-        let text: String = runs.iter().map(|run| run.text).collect();
+    fn shape_word(&self, word: &LineWord, sized_fonts: &SizedFonts) -> CTLine {
         let mut string = CFMutableAttributedString::new();
-        string.replace_str(
-            &utf16_cf_string_with_ascii(&text, true),
-            CFRange::init(0, 0),
-        );
-        struct Source {
-            range: Range<usize>,
-            font: CTFont,
-            glyphs: Vec<ShapedRunGlyph>,
-            width: CGFloat,
-            is_complete: bool,
+        string.replace_str(&utf16_cf_string(word.word.text), CFRange::init(0, 0));
+        // SAFETY: the range covers the whole attributed string.
+        unsafe {
+            string.set_attribute(
+                CFRange::init(0, string.char_len()),
+                kCTFontAttributeName,
+                &self.word_font(word, sized_fonts),
+            );
         }
-        let mut start = 0;
-        let mut sources: SmallVec<[Source; 16]> = runs
-            .iter()
-            .map(|run| {
-                let range = start..start + run.text.len();
-                start = range.end;
-                let font = sized_fonts.get(run.font_id, run.font_size, || {
-                    self.fonts[run.font_id.0].font.native_font()
-                });
-                let cf_range = CFRange::init(range.start as CFIndex, range.len() as CFIndex);
-                // SAFETY: the range covers this run in the attributed string.
-                unsafe {
-                    string.set_attribute(cf_range, kCTFontAttributeName, &font);
-                }
-                Source {
-                    glyphs: Vec::with_capacity(range.len()),
-                    range,
-                    font,
-                    width: 0.0,
-                    is_complete: true,
-                }
-            })
-            .collect();
+        CTLine::new_with_attributed_string(string.as_concrete_TypeRef())
+    }
 
-        let line = CTLine::new_with_attributed_string(string.as_concrete_TypeRef());
-        // The left edge of the current Core Text run in the line.
-        let mut line_x: CGFloat = 0.0;
-        for glyph_run in line.glyph_runs().iter() {
-            let indices = glyph_run.string_indices();
+    fn word_font(&self, word: &LineWord, sized_fonts: &SizedFonts) -> CTFont {
+        sized_fonts.get(word.font_id, word.font_size, || {
+            self.fonts[word.font_id.0].font.native_font()
+        })
+    }
+
+    /// Remembers the words of a line that Core Text laid out. Words that look different on their
+    /// own are remembered as such.
+    fn cache_words(
+        &mut self,
+        words: &[LineWord],
+        text: &str,
+        line: &CTLine,
+        sized_fonts: &SizedFonts,
+    ) {
+        struct Part {
+            text: Range<usize>,
+            first_glyph: usize,
+            font_id: Option<FontId>,
+            stands_alone: bool,
+        }
+        let mut end = 0;
+        let mut parts = SmallVec::<[Part; 16]>::new();
+        for word in words {
+            let start = end;
+            end += word.word.text.len();
+            parts.push(Part {
+                text: start..end,
+                first_glyph: usize::MAX,
+                font_id: None,
+                stands_alone: true,
+            });
+        }
+
+        let mut glyphs = Vec::with_capacity(text.len());
+        let mut ix = 0;
+        let mut x: CGFloat = 0.0;
+        let mut ix_converter = StringIndexConverter::new(text);
+        for run in line.glyph_runs().iter() {
+            let indices = run.string_indices();
             let Some(&first) = indices.first() else {
                 continue;
             };
-            let source_ix = sources.partition_point(|source| source.range.end <= first as usize);
-            let source = &mut sources[source_ix];
-            let font_id = runs[source_ix].font_id;
-            let run_width = glyph_run.get_typographic_bounds().width;
-            let uses_requested_font = glyph_run.attributes().is_some_and(|attributes| {
-                // SAFETY: `kCTFontAttributeName` is an immutable string constant.
+            ix_converter.seek_utf16_ix(first as usize);
+            let word = &words[parts.partition_point(|part| part.text.end <= ix_converter.utf8_ix)];
+            // SAFETY: `kCTFontAttributeName` is an immutable string constant.
+            let font = run.attributes().and_then(|attributes| {
                 attributes
                     .find(unsafe { kCTFontAttributeName })
                     .and_then(|font| font.downcast::<CTFont>())
-                    .is_some_and(|font| font == source.font)
             });
-            source.is_complete &= uses_requested_font;
-            let source_x = line_x - source.width;
-            for ((&id, position), &index) in glyph_run
+            let Some(font) = font else {
+                return;
+            };
+            let is_requested = font == self.word_font(word, sized_fonts);
+            let font_id = if is_requested {
+                word.font_id
+            } else {
+                let name = font.get_string_by_name_key(CTFontNameSpecifier::PostScript);
+                self.id_for_native_font(font, name)
+            };
+            let size = CGFloat::from(f32::from(word.font_size));
+            let units_per_em = CGFloat::from(self.fonts[word.font_id.0].metrics.units_per_em);
+            let is_exact = |advance: CGFloat| {
+                let half_units = advance / size * units_per_em * 2.0;
+                (half_units - half_units.round()).abs() <= half_units.abs() * 1e-12
+            };
+            for (((&id, position), &index), advance) in run
                 .glyphs()
                 .iter()
-                .zip(glyph_run.positions().iter())
+                .zip(run.positions().iter())
                 .zip(indices.iter())
+                .zip(glyph_advances(&run))
             {
-                source.is_complete &= id != 0 && id != INVALID_GLYPH;
-                source.glyphs.push(ShapedRunGlyph {
+                if is_requested && !is_exact(advance) {
+                    let fractional_fonts = &mut self.shaped_words.fractional_fonts;
+                    if fractional_fonts.len() >= MAX_SIZED_FONTS {
+                        fractional_fonts.clear();
+                    }
+                    fractional_fonts.insert(word.sized_font());
+                    return;
+                }
+                ix_converter.seek_utf16_ix(index as usize);
+                let index = ix_converter.utf8_ix;
+                while parts[ix].text.end <= index {
+                    ix += 1;
+                }
+                let part = &mut parts[ix];
+                if index < part.text.start {
+                    return;
+                }
+                part.first_glyph = part.first_glyph.min(glyphs.len());
+                let is_color = self.is_color_glyph(font_id, GlyphId(id.into()));
+                let has_expected_font = if words[ix].word.is_emoji {
+                    // Emoji that no font has look the same each time, but are also reported.
+                    !is_requested && is_color
+                } else {
+                    is_requested
+                };
+                part.stands_alone &= has_expected_font
+                    && *part.font_id.get_or_insert(font_id) == font_id
+                    && id != 0
+                    && id != INVALID_GLYPH
+                    && position.x == x
+                    && position.y == 0.0;
+                glyphs.push(ShapedWordGlyph {
+                    advance,
                     id,
-                    index: (index as usize - source.range.start) as u16,
-                    is_emoji: self.fonts[font_id.0]
-                        .face_info
-                        .is_color_glyph(GlyphId(id.into())),
-                    position: CGPoint::new(position.x - source_x, position.y),
+                    index: (index - part.text.start) as u16,
+                    is_emoji: is_color,
                 });
+                x += advance;
             }
-            source.width += run_width;
-            line_x += run_width;
         }
-        for (run, source) in runs.iter().zip(sources) {
-            let shaped = source.is_complete.then(|| ShapedFontRun {
-                glyphs: source.glyphs.into(),
-                width: source.width,
-            });
-            self.shaped_runs
-                .insert(run.sized_font(), run.text.into(), shaped);
+
+        for (word, part) in words.iter().zip(parts).rev() {
+            let mut glyphs = glyphs.split_off(part.first_glyph.min(glyphs.len()));
+            if self.shaped_words.get(word).is_some() {
+                continue;
+            }
+            if word.word.is_emoji {
+                // Several glyphs can make up an emoji, as in `join_clusters`.
+                let letters = word.word.text.grapheme_indices(true);
+                let starts: SmallVec<[u16; 8]> = letters.map(|(start, _)| start as u16).collect();
+                for glyph in &mut glyphs {
+                    let next = starts.partition_point(|&start| start <= glyph.index);
+                    glyph.index = starts[next - 1];
+                }
+            }
+            let shaped = part
+                .font_id
+                .filter(|_| part.stands_alone)
+                .map(|font_id| ShapedWord {
+                    font_id,
+                    glyphs: glyphs.into(),
+                });
+            self.shaped_words
+                .insert(word.sized_font(), word.word.text.into(), shaped);
         }
     }
 
@@ -1215,6 +1315,39 @@ impl AppleTextSystemState {
                 ..Default::default()
             };
         }
+        if let Some(words) = self.split_words(text, font_size, font_runs) {
+            self.shaped_words.start_line();
+            if let Some(layout) = self.layout_words(&words, text.len(), font_size, font_runs) {
+                return layout;
+            }
+            if let Some(missing) = self.shaped_words.find_missing(&words) {
+                // One long Core Text line costs less than many short ones.
+                if missing.len() * 2 > words.len() {
+                    let (layout, line) =
+                        self.layout_whole_line(text, font_size, font_runs, sized_fonts);
+                    self.cache_words(&words, text, &line, sized_fonts);
+                    return layout;
+                }
+                for ix in missing {
+                    let line = self.shape_word(&words[ix], sized_fonts);
+                    self.cache_words(&words[ix..=ix], words[ix].word.text, &line, sized_fonts);
+                }
+                if let Some(layout) = self.layout_words(&words, text.len(), font_size, font_runs) {
+                    return layout;
+                }
+            }
+        }
+        self.layout_whole_line(text, font_size, font_runs, sized_fonts)
+            .0
+    }
+
+    fn layout_whole_line(
+        &mut self,
+        text: &str,
+        font_size: Pixels,
+        font_runs: &[FontRun],
+        sized_fonts: &SizedFonts,
+    ) -> (LineLayout, CTLine) {
         // Construct the attributed string, converting UTF8 ranges to UTF16 ranges.
         let mut string = CFMutableAttributedString::new();
         let mut requested_fonts = SmallVec::<[(CFIndex, CTFont); 4]>::new();
@@ -1222,12 +1355,6 @@ impl AppleTextSystemState {
         let mut max_descent = 0.0f32;
 
         let text_is_ascii = text.is_ascii();
-        if text_is_ascii
-            && let Some(layout) =
-                self.layout_line_from_shaped_runs(text, font_size, font_runs, sized_fonts)
-        {
-            return layout;
-        }
         {
             string.replace_str(
                 &utf16_cf_string_with_ascii(text, text_is_ascii),
@@ -1457,15 +1584,32 @@ impl AppleTextSystemState {
             }
         }
         let typographic_bounds = line.get_typographic_bounds();
-        LineLayout {
+        let layout = LineLayout {
             runs,
             font_size,
             width: typographic_bounds.width.into(),
             ascent: max_ascent.into(),
             descent: max_descent.into(),
             len: text.len(),
-        }
+        };
+        (layout, line)
     }
+}
+
+fn glyph_advances(run: &CTRun) -> impl Iterator<Item = CGFloat> {
+    use objc2_core_foundation::{CFRange, CGSize};
+    let mut advances = SmallVec::<[_; 32]>::from_elem(CGSize::ZERO, run.glyph_count() as usize);
+    let all = CFRange {
+        location: 0,
+        length: 0,
+    };
+    // SAFETY: Both types stand for the same Core Text object, which `run` keeps alive, and
+    // `advances` has room for all of its glyphs.
+    unsafe {
+        (*run.as_concrete_TypeRef().cast::<objc2_core_text::CTRun>())
+            .advances(all, NonNull::from(advances.as_mut_slice()).cast());
+    }
+    advances.into_iter().map(|advance| advance.width)
 }
 
 fn is_right_to_left(run: &CTRun) -> bool {
@@ -1989,7 +2133,7 @@ mod optical_size_tests {
 #[cfg(test)]
 mod tests {
     use super::{
-        CFNumber, CFString, CTFontTraits, MAX_SHAPED_RUN_TEXT, MAX_SIZED_FONTS,
+        CFNumber, CFString, CTFontTraits, MAX_SHAPED_WORD_TEXT, MAX_SIZED_FONTS,
         has_required_font_traits, join_clusters, kCTFontSlantTrait, kCTFontSymbolicTrait,
         kCTFontWeightTrait, kCTFontWidthTrait, may_join_another,
     };
@@ -1997,7 +2141,7 @@ mod tests {
     use core_foundation::base::TCFType;
     use core_text::font::CTFontNameSpecifier;
     use gpui::{
-        DevicePixels, FontFallbacks, FontRun, FontWeight, GlyphId, LineLayout, PlatformTextSystem,
+        DevicePixels, FontFallbacks, FontRun, FontWeight, GlyphId, Pixels, PlatformTextSystem,
         RenderGlyphParams, ShapedGlyph, font, point, px,
     };
     use std::{borrow::Cow, sync::Arc};
@@ -2262,11 +2406,127 @@ mod tests {
         assert_eq!(shape(".SystemUIFont"), shape(".AppleSystemUIFont"));
     }
 
+    /// Lays out a line, checks it against Core Text's whole line, and returns whether it can be
+    /// made of cached words now.
+    fn is_made_of_words(
+        fonts: &AppleTextSystem,
+        text: &str,
+        font_size: Pixels,
+        runs: &[FontRun],
+    ) -> bool {
+        let mut state = fonts.state.write();
+        let line = state.layout_line(text, font_size, runs, &fonts.sized_fonts);
+        let (whole, _) = state.layout_whole_line(text, font_size, runs, &fonts.sized_fonts);
+        let from_words = state
+            .split_words(text, font_size, runs)
+            .and_then(|words| state.layout_words(&words, text.len(), font_size, runs));
+        for line in from_words.iter().chain([&line]) {
+            // This tells apart all floats, also 0 and -0.
+            assert_eq!(
+                format!("{line:#?}"),
+                format!("{whole:#?}"),
+                "{text:?} {runs:?}"
+            );
+        }
+        from_words.is_some()
+    }
+
     #[test]
-    fn test_layout_line_shapes_repeated_runs_like_the_whole_line() {
-        const TOKENS: [&str; 20] = [
-            "self", ".", "(", ")", " ", "    ", "->", "=>", "!=", "::", "fi", "ffi", "AV", "To",
-            "let", "0x1F", "//", "\"a b\"", "www", "-",
+    fn test_ordinary_lines_are_made_of_words() {
+        let fonts = AppleTextSystem::new();
+        let font_id = fonts.font_id(&font(".SystemUIFont")).unwrap();
+        for text in [
+            "a",
+            "The quick brown fox: it's 12:30, isn't it?",
+            "        let layout = system.layout_line(text, px(16.), &runs);",
+            "Съешь ещё этих мягких французских булок, да выпей же чаю",
+            "Τι λες; Όλα καλά!",
+            "Привет from Αθήνα",
+            "Crème brûlée – 5 €",
+            "1 2 3",
+            "До завтра 👋",
+            "👍🏽👩‍👩‍👧‍👦 🇯🇵 #️⃣1️⃣1",
+            "👩‍🍕 a",
+        ] {
+            let runs = [FontRun {
+                font_id,
+                len: text.len(),
+            }];
+            assert!(is_made_of_words(&fonts, text, px(16.), &runs), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn test_lines_that_core_text_shapes_as_a_whole_are_not_made_of_words() {
+        let fonts = AppleTextSystem::new();
+        let plex = include_bytes!("../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf");
+        fonts.add_fonts(vec![Cow::Borrowed(plex)]).unwrap();
+        let plex = fonts.font_id(&font("IBM Plex Sans")).unwrap();
+        let system = fonts.font_id(&font(".SystemUIFont")).unwrap();
+        for (text, font_id, size, is_ordinary) in [
+            // An opening quote at the start of a line is moved.
+            ("a “so” b", system, 15., true),
+            ("“so” b", system, 15., false),
+            // The width is halfway between two `f32`, and the order of the sum decides.
+            ("line wide text", plex, 16., true),
+            ("line wide text", plex, 16.6, false),
+        ] {
+            let len = text.len();
+            assert_eq!(
+                is_made_of_words(&fonts, text, px(size), &[FontRun { font_id, len }]),
+                is_ordinary,
+                "{text:?} {size}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_layout_line_reuses_words_like_the_whole_line() {
+        const WORDS: [&str; 44] = [
+            "self",
+            ".",
+            "(",
+            ")",
+            "->",
+            "!=",
+            "fi",
+            "ffi",
+            "AV",
+            "To",
+            "0x1F",
+            "\"a b\"",
+            "www",
+            "\u{a0}",
+            "don’t",
+            "Ærø",
+            "é",
+            "“so”",
+            "12:30",
+            "…",
+            "€5",
+            "Съешь",
+            "ещё",
+            "А",
+            "Т",
+            "Ў",
+            "«так»",
+            "№",
+            "кто-то",
+            "Καλημέρα",
+            "Α",
+            "ώ",
+            "ς",
+            "Τ",
+            "«ναι»",
+            "😀",
+            "👍🏽",
+            "👩‍👩‍👧‍👦",
+            "🇯🇵",
+            "1️⃣",
+            "👩‍🍕",
+            "©️",
+            "\t",
+            "é",
         ];
         let fonts = AppleTextSystem::new();
         fonts
@@ -2274,70 +2534,58 @@ mod tests {
                 Cow::Borrowed(include_bytes!(
                     "../../../assets/fonts/lilex/Lilex-Regular.ttf"
                 )),
+                Cow::Borrowed(include_bytes!(
+                    "../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf"
+                )),
                 Cow::Borrowed(include_bytes!("../../gpui/test_fonts/GpuiTestColor.ttf")),
             ])
             .unwrap();
-        // The last font lacks most of the characters.
-        let font_ids = ["Lilex", ".SystemUIFont", "Helvetica", "GpuiTestColor"]
-            .map(|family| fonts.font_id(&font(family)).unwrap());
+        // Helvetica and Times New Roman move letters next to a space. The last font lacks most of
+        // the characters.
+        let font_ids = [
+            "Lilex",
+            "IBM Plex Sans",
+            ".SystemUIFont",
+            ".AppleSystemUIFontSerif",
+            "Menlo",
+            "Helvetica",
+            "Times New Roman",
+            "GpuiTestColor",
+        ]
+        .map(|family| fonts.font_id(&font(family)).unwrap());
         let mut seed = 1u32;
         let mut random = |end: usize| {
             seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
             (seed >> 16) as usize % end
         };
-        for line_index in 0..2_000 {
+        let mut from_words = [0; 8];
+        for line_index in 0..4_000 {
             let font_size = px([12., 13.5, 15.][random(3)]);
             let mut text = String::new();
             let mut runs = Vec::new();
-            for _ in 0..2 + random(6) {
+            for _ in 0..1 + random(4) {
                 let start = text.len();
-                for _ in 0..random(3) {
-                    text.push_str(TOKENS[random(TOKENS.len())]);
+                for _ in 0..random(5) {
+                    text.push_str(WORDS[random(WORDS.len())]);
+                    text.push_str(["", " ", " ", "  "][random(4)]);
                 }
                 // Most lines use one font, like highlighted code.
-                let font_id = font_ids[if line_index % 2 == 0 {
-                    line_index / 2 % font_ids.len()
+                let font_id = font_ids[if line_index % 8 < 6 {
+                    line_index / 8 % font_ids.len()
                 } else {
                     random(font_ids.len())
                 }];
                 let len = text.len() - start;
                 runs.push(FontRun { font_id, len });
             }
-            let line = fonts.layout_line(&text, font_size, &runs);
-
-            // Only ASCII runs are shaped on their own, so another letter has the whole line shaped.
-            runs.push(FontRun {
-                font_id: font_ids[0],
-                len: "é".len(),
-            });
-            let whole = fonts.layout_line(&format!("{text}é"), font_size, &runs);
-
-            let glyphs = |line: &LineLayout| {
-                line.runs
-                    .iter()
-                    .flat_map(|run| run.glyphs.iter().map(|glyph| (run.font_id, glyph.clone())))
-                    .collect::<Vec<_>>()
-            };
-            let mut expected = glyphs(&whole);
-            let (_, end) = expected.pop().unwrap();
-            let actual = glyphs(&line);
-            assert_eq!(actual.len(), expected.len(), "{text:?} {runs:?}");
-            for ((font_id, glyph), (expected_font_id, expected)) in actual.iter().zip(&expected) {
-                assert_eq!(font_id, expected_font_id, "{text:?} {runs:?}");
-                assert_eq!(glyph.id, expected.id, "{text:?} {runs:?}");
-                assert_eq!(glyph.index, expected.index, "{text:?} {runs:?}");
-                assert_eq!(glyph.is_emoji, expected.is_emoji, "{text:?} {runs:?}");
-                let offset = glyph.position - expected.position;
-                assert!(
-                    offset.x.abs() < px(0.001) && offset.y.abs() < px(0.001),
-                    "{text:?} {runs:?}: {glyph:?} instead of {expected:?}"
-                );
+            if is_made_of_words(&fonts, &text, font_size, &runs) {
+                from_words[line_index / 8 % font_ids.len()] += 1;
             }
-            assert!(
-                (line.width - end.position.x).abs() < px(0.001),
-                "{text:?} {runs:?}"
-            );
         }
+        assert!(
+            from_words[..7].iter().all(|&count| count > 100),
+            "{from_words:?}"
+        );
     }
 
     #[test]
@@ -2410,66 +2658,124 @@ mod tests {
     }
 
     #[test]
-    fn test_shaped_runs_merge_across_empty_runs_and_promote_fallback() {
+    fn test_shaped_words_merge_across_empty_runs() {
+        let fonts = AppleTextSystem::new();
+        let font_id = fonts.font_id(&font("Helvetica")).unwrap();
+        let other = fonts.font_id(&font("Menlo")).unwrap();
+        let runs = [(font_id, 2), (other, 0), (font_id, 2)];
+        let runs = runs.map(|(font_id, len)| FontRun { font_id, len });
+        assert!(is_made_of_words(&fonts, "abcd", px(16.), &runs));
+        let line = fonts.layout_line("abcd", px(16.), &runs);
+        assert_eq!(line.runs.len(), 1);
+        let indices = line.runs[0].glyphs.iter().map(|glyph| glyph.index);
+        assert_eq!(indices.collect::<Vec<_>>(), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn test_words_that_depend_on_their_line_are_remembered() {
         let fonts = AppleTextSystem::new();
         fonts
             .add_fonts(vec![Cow::Borrowed(include_bytes!(
-                "../../gpui/test_fonts/GpuiTestColor.ttf"
+                "../../gpui/test_fonts/GpuiTestEmoji.ttf"
             ))])
             .unwrap();
-        let font_id = fonts.font_id(&font("Helvetica")).unwrap();
-        let color = fonts.font_id(&font("GpuiTestColor")).unwrap();
-        let mut runs = [
-            FontRun { font_id, len: 2 },
-            FontRun {
-                font_id: color,
-                len: 0,
-            },
-            FontRun { font_id, len: 2 },
-        ];
+        // This font has the emoji itself, so it could join it with the text around it.
+        let font_id = fonts.font_id(&font("GpuiTestEmoji")).unwrap();
+        let runs = [FontRun { font_id, len: 4 }];
         for _ in 0..2 {
-            let line = fonts.layout_line("abcd", px(16.), &runs);
-            assert_eq!(line.runs.len(), 1);
-            assert_eq!(
-                line.runs[0]
-                    .glyphs
-                    .iter()
-                    .map(|g| g.index)
-                    .collect::<Vec<_>>(),
-                [0, 1, 2, 3]
-            );
-        }
-        runs[0].font_id = color;
-        fonts.layout_line("abcd", px(16.), &runs);
-        fonts.state.write().shaped_runs.current.text_len = MAX_SHAPED_RUN_TEXT;
-        for _ in 0..2 {
-            let line = fonts.layout_line("abcd", px(16.), &runs);
-            assert_ne!(line.runs[0].font_id, color);
-            let state = fonts.state.read();
-            let current = &state.shaped_runs.current;
-            assert!(current.runs[&(color, 16f32.to_bits())]["ab"].is_none());
+            assert!(!is_made_of_words(&fonts, "😀", px(16.), &runs));
+            let mut state = fonts.state.write();
+            let current = &mut state.shaped_words.current;
+            assert!(current.words[&(font_id, 16f32.to_bits())]["😀"].is_none());
             assert_eq!(current.text_len, 4);
+            // The next line starts another generation.
+            current.text_len = MAX_SHAPED_WORD_TEXT;
         }
     }
 
     #[test]
-    fn test_shaped_runs_are_kept_while_used_and_bounded() {
+    fn test_advances_that_core_text_rounds_differently_are_not_reused() {
+        let fonts = AppleTextSystem::new();
+        let text = "The time is 12:30, or 1,000.50 in tenths.";
+        for (weight, reuses_words) in [
+            (FontWeight::NORMAL, true),
+            (FontWeight::SEMIBOLD, false),
+            (FontWeight::BOLD, true),
+        ] {
+            let mut font = font(".SystemUIFont");
+            font.weight = weight;
+            let font_id = fonts.font_id(&font).unwrap();
+            let len = text.len();
+            // Core Text rounds in another way the first time it sees a pair of glyphs.
+            fonts.layout_line(text, px(15.), &[FontRun { font_id, len }]);
+            assert_eq!(
+                is_made_of_words(&fonts, text, px(15.), &[FontRun { font_id, len }]),
+                reuses_words,
+                "{weight:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_words_follow_added_fonts() {
+        let fonts = AppleTextSystem::new();
+        let add_emoji = || {
+            let emoji = include_bytes!("../../gpui/test_fonts/GpuiTestEmoji.ttf");
+            fonts.add_fonts(vec![Cow::Borrowed(emoji)]).unwrap();
+            fonts.font_id(&font("GpuiTestEmoji")).unwrap()
+        };
+        let mut text_font = font("Menlo");
+        text_font.fallbacks = Some(FontFallbacks::from_fonts(vec!["GpuiTestEmoji".into()]));
+        let first = add_emoji();
+        let font_id = fonts.font_id(&text_font).unwrap();
+        let runs = [FontRun { font_id, len: 6 }];
+        assert!(is_made_of_words(&fonts, "a 😀", px(16.), &runs));
+        assert_ne!(add_emoji(), first);
+        assert!(is_made_of_words(&fonts, "a 😀", px(16.), &runs));
+    }
+
+    #[test]
+    fn test_shaped_words_stay_bounded_while_the_font_size_animates() {
+        let fonts = AppleTextSystem::new();
+        let regular = fonts.font_id(&font(".SystemUIFont")).unwrap();
+        let mut semibold = font(".SystemUIFont");
+        semibold.weight = FontWeight::SEMIBOLD;
+        let semibold = fonts.font_id(&semibold).unwrap();
+        let text = "Growing text";
+        for step in 0..5_000 {
+            let size = px(10. + step as f32 / 1024.);
+            for font_id in [regular, semibold] {
+                let len = text.len();
+                fonts.layout_line(text, size, &[FontRun { font_id, len }]);
+            }
+        }
+        let state = fonts.state.read();
+        let cache = &state.shaped_words;
+        assert!(cache.fractional_fonts.len() <= MAX_SIZED_FONTS);
+        for generation in [&cache.current, &cache.previous] {
+            assert!(generation.text_len <= MAX_SHAPED_WORD_TEXT + text.len());
+            assert!(generation.words.len() <= MAX_SHAPED_WORD_TEXT / text.len() + 1);
+        }
+    }
+
+    #[test]
+    fn test_shaped_words_are_kept_while_used_and_bounded() {
         let fonts = AppleTextSystem::new();
         let font_id = fonts.font_id(&font("Helvetica")).unwrap();
         let mut kept = None;
-        for step in 0..MAX_SHAPED_RUN_TEXT {
+        for step in 0..MAX_SHAPED_WORD_TEXT {
             let runs = [FontRun { font_id, len: 3 }, FontRun { font_id, len: 5 }];
             fonts.layout_line(&format!("let{step:05}"), px(16.), &runs);
 
             let state = fonts.state.read();
-            let cache = &state.shaped_runs;
-            assert!(cache.current.text_len <= MAX_SHAPED_RUN_TEXT + 8);
-            assert!(cache.previous.text_len <= MAX_SHAPED_RUN_TEXT + 8);
+            let cache = &state.shaped_words;
+            assert!(cache.current.text_len <= MAX_SHAPED_WORD_TEXT + 8);
+            assert!(cache.previous.text_len <= MAX_SHAPED_WORD_TEXT + 8);
             let run = [&cache.current, &cache.previous]
                 .into_iter()
                 .find_map(|generation| {
                     generation
-                        .runs
+                        .words
                         .get(&(font_id, 16f32.to_bits()))?
                         .get("let")?
                         .as_ref()

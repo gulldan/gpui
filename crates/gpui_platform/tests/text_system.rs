@@ -1075,6 +1075,68 @@ fn cached_mixed_script_layouts_match_uncached_ones() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn earlier_lines_do_not_change_a_line() -> Result<()> {
+    // The words are the same, but not the ones next to them.
+    const LINES: [&str; 10] = [
+        "To Ada, the AV club",
+        "Ada, to the AV  club",
+        "fi != ffi -> x.y (To)",
+        "(To) x.y -> ffi != fi",
+        "Съешь ещё этих булок, №5",
+        "№5 булок, ещё этих Съешь",
+        "Τι λες; Όλα καλά!",
+        "καλά! Όλα Τι λες;",
+        "Съешь (To) Όλα 12, x.y 5",
+        "5 12, Όλα (To) x.y Съешь",
+    ];
+    let layouts = |is_reversed: bool| -> Result<Vec<String>> {
+        let text_system = gpui_platform::current_text_system();
+        text_system.add_fonts(vec![Cow::Borrowed(IBM_PLEX), Cow::Borrowed(LILEX)])?;
+        let plain = text_system.font_id(&font("IBM Plex Sans"))?;
+        let code = text_system.font_id(&font("Lilex"))?;
+        let mut lines = Vec::new();
+        for text in LINES {
+            let middle = text.floor_char_boundary(text.len() / 2);
+            for runs in [
+                vec![(plain, text.len())],
+                vec![(code, text.len())],
+                vec![(code, middle), (plain, text.len() - middle)],
+            ] {
+                let runs = runs
+                    .into_iter()
+                    .map(|(font_id, len)| FontRun { font_id, len });
+                lines.push((text, runs.collect::<Vec<_>>()));
+            }
+        }
+        if is_reversed {
+            lines.reverse();
+        }
+        let mut layouts = Vec::new();
+        for size in [13., 20.] {
+            layouts.push(
+                lines
+                    .iter()
+                    .map(|(text, runs)| {
+                        format!(
+                            "{text:?} {:#?}",
+                            text_system.layout_line(text, px(size), runs)
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            );
+        }
+        if is_reversed {
+            layouts.iter_mut().for_each(|lines| lines.reverse());
+        }
+        Ok(layouts.concat())
+    };
+    for (line, reversed) in layouts(false)?.iter().zip(&layouts(true)?) {
+        assert_eq!(line, reversed);
+    }
+    Ok(())
+}
+
 // Only a window can end a frame outside `gpui`, and `TestAppContext` needs
 // `test-support`. Dev-dependencies leave it off because benchmarks share them.
 #[cfg(feature = "test-support")]
