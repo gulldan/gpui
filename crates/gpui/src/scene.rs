@@ -2119,6 +2119,10 @@ impl SpriteRun {
 pub(crate) trait GlyphSprite: Into<Primitive> + Copy {
     const KIND: PrimitiveKind;
 
+    /// Paints the sprite like [`Scene::insert_primitive`]. In an open layer, it skips the
+    /// [`Primitive`] in between, which takes longer to build and match than the sprite itself.
+    fn insert_into(self, scene: &mut Scene);
+
     fn clipped_bounds(&self) -> Bounds<ScaledPixels>;
 
     fn move_down(&mut self, down: ScaledPixels, content_mask: ContentMask<ScaledPixels>);
@@ -2133,6 +2137,20 @@ macro_rules! impl_glyph_sprite {
     ($sprite:ident, $sprites:ident, $run:ident) => {
         impl GlyphSprite for $sprite {
             const KIND: PrimitiveKind = PrimitiveKind::$sprite;
+
+            #[inline(always)]
+            fn insert_into(self, scene: &mut Scene) {
+                debug_assert!(self.transformation.is_unit());
+                let (left, top, right, bottom) =
+                    clip_edges(&self.bounds, &self.content_mask.bounds);
+                match &mut scene.direct_layer {
+                    Some(layer) if right > left && bottom > top => {
+                        layer.record_edges(Self::KIND, left, top, right, bottom);
+                        scene.$sprites.push(self);
+                    }
+                    _ => scene.insert_primitive(self),
+                }
+            }
 
             #[inline(always)]
             fn clipped_bounds(&self) -> Bounds<ScaledPixels> {
@@ -2543,12 +2561,15 @@ fn advance_sprite_batch_end<T>(
     order_and_texture: impl Fn(&T) -> (DrawOrder, AtlasTextureId),
 ) -> usize {
     let mut end = start + 1;
-    while end < slice.len() {
-        let (order, tex) = order_and_texture(&slice[end]);
-        if order > max_order || tex != texture_id {
+    while let Some(sprite) = slice.get(end) {
+        let key @ (order, texture) = order_and_texture(sprite);
+        if order > max_order || texture != texture_id {
             break;
         }
-        end += 1;
+        // The sprites are sorted, so those of a line of text follow each other. A search in all
+        // of them would take longer than a step to the next line.
+        let near = &slice[end..slice.len().min(end + 64)];
+        end += near.partition_point(|sprite| order_and_texture(sprite) == key);
     }
     end
 }
@@ -3588,6 +3609,7 @@ fn is_occluded_by_active(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand::{Rng as _, SeedableRng as _, rngs::StdRng};
 
     fn square(x: f32) -> Bounds<ScaledPixels> {
         Bounds {
@@ -5997,5 +6019,60 @@ mod tests {
         assert_eq!(direct.native_views[0].order, staged.native_views[0].order);
         assert_eq!(direct.customs.len(), 1);
         assert_eq!(direct.customs[0].order, staged.customs[0].order);
+    }
+
+    #[test]
+    fn sprite_batches_end_where_a_walk_over_every_sprite_does() {
+        let mut rng = StdRng::seed_from_u64(1);
+        for _ in 0..2000 {
+            let (orders, textures) = (rng.random_range(1..6), rng.random_range(1..4));
+            let mut sprites = (0..rng.random_range(1..400))
+                .map(|_| (rng.random_range(1..=orders), rng.random_range(0..textures)))
+                .collect::<Vec<(DrawOrder, u32)>>();
+            sprites.sort_unstable();
+            let order_and_texture = |&(order, index): &(DrawOrder, u32)| {
+                let kind = crate::AtlasTextureKind::Monochrome;
+                (order, AtlasTextureId { index, kind })
+            };
+            let start = rng.random_range(0..sprites.len());
+            let (order, texture) = order_and_texture(&sprites[start]);
+            let max_order = rng.random_range(order..=orders);
+            let walked = sprites[start..]
+                .iter()
+                .map(order_and_texture)
+                .take_while(|sprite| sprite.0 <= max_order && sprite.1 == texture)
+                .count();
+            assert_eq!(
+                advance_sprite_batch_end(&sprites, start, max_order, texture, order_and_texture),
+                start + walked
+            );
+        }
+    }
+
+    #[test]
+    fn a_glyph_painted_into_a_layer_equals_an_inserted_primitive() {
+        let paint = |insert: fn(MonochromeSprite, &mut Scene)| {
+            let mut scene = Scene::default();
+            for layer in 0..3 {
+                scene.push_layer();
+                scene.insert_primitive(quad(layer as f32));
+                // Before its mask, cut by it on either side, inside, and after it.
+                for x in [-20., -4., 30., 96., 200.] {
+                    let mut glyph = make_mono_at(x + layer as f32, 0., 0);
+                    glyph.content_mask.bounds.size.width = ScaledPixels(100.);
+                    insert(glyph, &mut scene);
+                }
+                scene.pop_layer();
+            }
+            insert(make_mono_at(0., 0., 0), &mut scene);
+            scene.finish();
+            scene
+        };
+        let painted = paint(MonochromeSprite::insert_into);
+        let inserted = paint(|glyph, scene| scene.insert_primitive(glyph));
+        assert_eq!(painted.monochrome_sprites, inserted.monochrome_sprites);
+        assert_eq!(painted.quads, inserted.quads);
+        assert_eq!(painted.culled_primitives(), inserted.culled_primitives());
+        assert_eq!(inserted.culled_primitives(), 6);
     }
 }

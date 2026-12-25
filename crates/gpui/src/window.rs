@@ -7664,7 +7664,7 @@ impl Window {
                 glyphs,
                 &self.text_system,
                 self.sprite_atlas.as_ref(),
-                |bounds, tile| scene.insert_primitive(sprite(bounds, tile)),
+                |bounds, tile| sprite(bounds, tile).insert_into(scene),
             );
         }
         let mut recorder = self.rendered_frame.records.record_sprites();
