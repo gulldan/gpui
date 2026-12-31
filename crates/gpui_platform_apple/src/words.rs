@@ -29,6 +29,7 @@ use skrifa::{
                 ChainedSequenceContext, ClassDef, CoverageTable, FeatureList, LookupFlag,
                 ScriptList, SequenceContext,
             },
+            maxp::Maxp,
             morx::{self, LigatureSubtable, Morx},
         },
         types::BigEndian,
@@ -56,37 +57,52 @@ pub(crate) struct WordRules {
 }
 
 impl WordRules {
-    /// Reads the rules of a face. `table` returns the table with the given tag, and `glyph` the
-    /// glyph of a character, if the face has it.
+    /// Reads the rules of a face. `table` returns the table with the given tag, and `glyphs` the
+    /// glyphs of characters, 0 for those that the face lacks.
     ///
     /// No character starts a word in a face whose tables can't be read.
     pub(crate) fn new<T: Deref<Target = [u8]>>(
         table: impl Fn([u8; 4]) -> Option<T>,
-        glyph: impl Fn(char) -> Option<u32>,
+        glyphs: impl FnOnce(&[u16]) -> Vec<u16>,
     ) -> Self {
         let mut rules = Self {
             characters: CharacterSet::default(),
             word_starts: CharacterSet::default(),
             scripts_agree: scripts_agree(&table).unwrap_or(false),
         };
-        let tied = glyph(' ').and_then(|space| glyphs_tied_to(space.into(), &table).ok());
-        for character in (' '..CharacterSet::END).filter(|&character| is_ordinary(character)) {
-            if let Some(glyph) = glyph(character) {
-                rules.characters.insert(character);
-                if tied
-                    .as_ref()
-                    .is_some_and(|tied| !tied.contains(glyph.into()))
-                {
-                    rules.word_starts.insert(character);
-                }
+        let ordinary = (' '..CharacterSet::END).filter(|&character| is_ordinary(character));
+        let glyphs = glyphs(
+            &ordinary
+                .clone()
+                .map(|character| character as u16)
+                .collect::<Vec<_>>(),
+        );
+        let glyphs = ordinary.zip(glyphs).filter(|&(_, glyph)| glyph != 0);
+        let space = glyphs
+            .clone()
+            .next()
+            .filter(|&(character, _)| character == ' ');
+        let tied = space.and_then(|(_, space)| glyphs_tied_to(space.into(), &table).ok());
+        for (character, glyph) in glyphs {
+            rules.characters.insert(character);
+            if tied
+                .as_ref()
+                .is_some_and(|tied| !tied.contains(glyph.into()))
+            {
+                rules.word_starts.insert(character);
             }
         }
         rules
     }
 
-    /// Cuts text set in the face into words. Returns `false` if it has to be shaped with the rest
-    /// of its line.
-    pub(crate) fn split<'a>(&self, text: &'a str, mut push: impl FnMut(Word<'a>)) -> bool {
+    /// Cuts text set in the face into words, or only into text and emoji unless `at_spaces`. Returns
+    /// `false` if it has to be shaped with the rest of its line.
+    pub(crate) fn split<'a>(
+        &self,
+        text: &'a str,
+        at_spaces: bool,
+        mut push: impl FnMut(Word<'a>),
+    ) -> bool {
         let mut start = 0;
         let mut ix = 0;
         let mut after_space = false;
@@ -116,8 +132,10 @@ impl WordRules {
                     return false;
                 }
             }
-            let starts_word =
-                after_space && character != ' ' && self.word_starts.contains(character);
+            let starts_word = at_spaces
+                && after_space
+                && character != ' '
+                && self.word_starts.contains(character);
             if start < ix && (!is_text || starts_word) {
                 push(Word {
                     text: &text[start..ix],
@@ -160,7 +178,6 @@ impl WordRules {
 pub(crate) fn words_stand_alone<'a>(
     words: impl Iterator<Item = (Word<'a>, &'a WordRules)> + Clone,
 ) -> bool {
-    let is_quote = |character| matches!(character, '‘'..='‟');
     let mut follows_space = false;
     let mut rest = words.clone().peekable();
     while let Some((word, _)) = rest.next() {
@@ -197,9 +214,14 @@ pub(crate) fn words_stand_alone<'a>(
                 return false;
             }
         }
-        before = letters.last().or(first).or(before);
+        before = letters.next_back().or(first).or(before);
     }
     true
+}
+
+/// Whether a character is a curly quote.
+pub(crate) fn is_quote(character: char) -> bool {
+    matches!(character, '‘'..='‟')
 }
 
 /// The scripts of ordinary letters.
@@ -402,7 +424,13 @@ fn glyphs_tied_to<T: Deref<Target = [u8]>>(
     let kern = kern.as_deref().map(|data| Kern::read(data.into()));
     let kern = kern.transpose()?;
 
+    let maxp = table(*b"maxp");
+    let maxp = maxp.as_deref().map(|data| Maxp::read(data.into()));
+
     let mut ties = Ties {
+        glyph_count: maxp
+            .transpose()?
+            .map_or(DELETED_GLYPH, |maxp| maxp.num_glyphs()),
         spaces: IntSet::empty(),
         tied: IntSet::empty(),
         ignores_spaces: false,
@@ -434,6 +462,7 @@ fn glyphs_tied_to<T: Deref<Target = [u8]>>(
 }
 
 struct Ties {
+    glyph_count: u16,
     /// The glyphs that a space can become.
     spaces: IntSet<GlyphId>,
     /// The glyphs that some rule expects right after one of `spaces`, and those that can become one.
@@ -632,8 +661,8 @@ impl Ties {
                                 let skips_next = !table.value_format2().is_empty();
                                 let coverage = table.coverage()?;
                                 let (first, second) = (table.class_def1()?, table.class_def2()?);
-                                let firsts = coverage.iter().map(GlyphId::from);
-                                let rows: IntSet<u16> = firsts
+                                let rows: IntSet<u16> = coverage
+                                    .iter()
                                     .filter(|&glyph| self.is_before_tie(glyph))
                                     .map(|glyph| first.get(glyph) as u16)
                                     .collect();
@@ -874,7 +903,7 @@ impl Ties {
             for subtable in all(chain.subtables().iter(), chain.n_subtables())? {
                 match subtable.kind()? {
                     morx::SubtableKind::NonContextual(lookup) => {
-                        for glyph in 0..DELETED_GLYPH {
+                        for glyph in 0..self.glyph_count {
                             match lookup.value(glyph) {
                                 Ok(DELETED_GLYPH) => {
                                     return Err(ReadError::MalformedData("deleted glyphs"));
@@ -1029,7 +1058,7 @@ impl Ties {
 
     fn follow_kerning(&mut self, kerning: impl Fn(GlyphId, GlyphId) -> Option<i32>) {
         for space in self.spaces.iter() {
-            for glyph in (0..DELETED_GLYPH).map(GlyphId::from) {
+            for glyph in (0..self.glyph_count).map(GlyphId::from) {
                 if kerning(space, glyph).is_some_and(|value| value != 0) {
                     self.tied.insert(glyph);
                 }
@@ -1145,14 +1174,17 @@ mod tests {
         let characters = font.charmap();
         WordRules::new(
             |tag| Some(font.table_data(Tag::new(&tag))?.as_bytes()),
-            |character| characters.map(character).map(GlyphId::to_u32),
+            |units| {
+                let glyph = |&unit: &u16| characters.map(unit).map_or(0, |glyph| glyph.to_u32());
+                units.iter().map(|unit| glyph(unit) as u16).collect()
+            },
         )
     }
 
     /// The words of `text`, with emoji in brackets.
     fn split(rules: &WordRules, text: &str) -> Option<Vec<String>> {
         let mut words = Vec::new();
-        let is_split = rules.split(text, |word| {
+        let is_split = rules.split(text, true, |word| {
             words.push(if word.is_emoji {
                 format!("[{}]", word.text)
             } else {
@@ -1173,7 +1205,13 @@ mod tests {
             .collect();
         let rules = WordRules::new(
             |tag| Some(&*tables.iter().find(|(other, _)| *other == tag)?.1),
-            |character| " abcd".find(character).map(|ix| ix as u32 + 1),
+            |units| {
+                let glyph = |unit| " abcd".encode_utf16().position(|other| other == unit);
+                let glyphs = units
+                    .iter()
+                    .map(|&unit| glyph(unit).map_or(0, |ix| ix as u16 + 1));
+                glyphs.collect()
+            },
         );
         let is_tied = |letter: &char| !rules.word_starts.contains(*letter);
         "abcd".chars().filter(is_tied).collect()
@@ -1280,7 +1318,7 @@ mod tests {
         let stand_alone = |runs: &[&str], rules| {
             let mut words = Vec::new();
             for run in runs {
-                assert!(same.split(run, |word| words.push((word, rules))));
+                assert!(same.split(run, true, |word| words.push((word, rules))));
             }
             words_stand_alone(words.into_iter())
         };
